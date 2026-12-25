@@ -1,9 +1,9 @@
 """
-Her Eyes — Instant True-Color ASCII Art & Video Player
-- Instant display (no startup delay/animation)
-- Enhanced eye & facial detail with adaptive CLAHE + true-color matching
-- Smooth 60 FPS video streaming (10+ min videos) + bundled ffmpeg audio sync
-- Universal image & video support (JPG, PNG, WEBP, GIF, BMP, MP4, MOV, MKV, AVI, WEBM, etc.)
+Her Eyes — True-Color ASCII Art & Video Player
+- Reference-style particle convergence intro (scattered characters swirl into the photo/video)
+- Clean, static-free display after convergence (no mouse ripple, no shimmer wave)
+- Enhanced eye & facial detail with adaptive CLAHE + exact true-color matching
+- Smooth 60 FPS video streaming (10+ min videos) + background ffmpeg audio sync
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ CELL_H = BASE_CELL_H
 FONT_SIZE = BASE_FONT_SIZE
 
 BG_COLOR = (8, 8, 10)
+CONVERGE_DURATION = 2.8
 DEFAULT_FPS = 24.0
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".bmp", ".tiff", ".tif", ".ico"}
@@ -115,7 +116,6 @@ def enhance_and_convert(bgr_frame: np.ndarray, cols: int, rows: int) -> tuple[np
     rgb = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB)
     gray_u8 = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
 
-    # Blend raw luminance with CLAHE so iris, lashes, and eye highlights pop sharply
     clahe_u8 = _CLAHE.apply(gray_u8)
     gray = (0.60 * gray_u8.astype(np.float32)) + (0.40 * clahe_u8.astype(np.float32))
 
@@ -255,6 +255,76 @@ class VideoStreamer:
         self.cap.release()
 
 
+class ParticleSystem:
+    """Scattered ASCII particles that swirl and attach into the target photo/video grid."""
+
+    def __init__(self, rows: int, cols: int, win_w: int, win_h: int) -> None:
+        self.rows = rows
+        self.cols = cols
+        self.win_w = win_w
+        self.win_h = win_h
+        self.count = rows * cols
+
+        xs = np.arange(cols, dtype=np.float32) * CELL_W
+        ys = np.arange(rows, dtype=np.float32) * CELL_H
+        grid_x, grid_y = np.meshgrid(xs, ys)
+        self.target_x = grid_x.ravel()
+        self.target_y = grid_y.ravel()
+        self.reset()
+
+    def reset(self) -> None:
+        rng = np.random.default_rng()
+        self.start_x = rng.uniform(0, self.win_w, size=self.count).astype(np.float32)
+        self.start_y = rng.uniform(0, self.win_h, size=self.count).astype(np.float32)
+        self.swirl_amp = rng.uniform(-110.0, 110.0, size=self.count).astype(np.float32)
+        self.swirl_phase = rng.uniform(0, 2 * math.pi, size=self.count).astype(np.float32)
+        self.delay = rng.uniform(0.0, 0.35, size=self.count).astype(np.float32)
+        self.rand_chars = rng.integers(1, len(ASCII_CHARS), size=self.count, dtype=np.int32)
+
+    def draw(
+        self,
+        surface: pygame.Surface,
+        glyphs: GlyphCache,
+        indices: np.ndarray,
+        rgb_q: np.ndarray,
+        elapsed: float,
+        color_mode: int,
+    ) -> bool:
+        if elapsed >= CONVERGE_DURATION:
+            return True
+
+        flat_idx = indices.ravel()
+        flat_rgb = rgb_q.reshape(-1, 3).tolist()
+
+        span = max(0.2, CONVERGE_DURATION - 0.35)
+        t = np.clip((elapsed - self.delay) / span, 0.0, 1.0)
+        ease = 1.0 - (1.0 - t) ** 3
+
+        swirl = np.sin(ease * math.pi) * (1.0 - ease) * self.swirl_amp
+        cur_x = (self.start_x + (self.target_x - self.start_x) * ease + swirl * np.cos(self.swirl_phase)).astype(np.int32).tolist()
+        cur_y = (self.start_y + (self.target_y - self.start_y) * ease + swirl * np.sin(self.swirl_phase)).astype(np.int32).tolist()
+
+        char_indices = np.where(t > 0.42, flat_idx, self.rand_chars).tolist()
+        get_tc = glyphs.get_true_color
+        get_th = glyphs.get_themed
+
+        if color_mode == 0:
+            blits = [
+                (get_tc(c_idx, rgb_v[0], rgb_v[1], rgb_v[2]), (x, y))
+                for x, y, c_idx, rgb_v in zip(cur_x, cur_y, char_indices, flat_rgb)
+                if c_idx > 0
+            ]
+        else:
+            theme = color_mode - 1
+            blits = [
+                (get_th(theme, c_idx), (x, y))
+                for x, y, c_idx in zip(cur_x, cur_y, char_indices)
+                if c_idx > 0
+            ]
+        surface.blits(blits, doreturn=False)
+        return False
+
+
 def draw_ascii_frame(
     surface: pygame.Surface,
     glyphs: GlyphCache,
@@ -262,7 +332,7 @@ def draw_ascii_frame(
     rgb_q: np.ndarray,
     color_mode: int,
 ) -> None:
-    """Crisp, instant 60-FPS ASCII grid renderer."""
+    """Clean, crisp 60-FPS ASCII grid renderer (no shimmer or mouse effects)."""
     rows, cols = indices.shape
     idx_list = indices.tolist()
     get_tc = glyphs.get_true_color
@@ -418,6 +488,7 @@ def main() -> None:
     font = pygame.font.SysFont("consolas", FONT_SIZE, bold=True)
     hud_font = pygame.font.SysFont("consolas", 13)
     glyphs = GlyphCache(font)
+    particles = ParticleSystem(rows, cols, win_w, win_h)
     audio = BackgroundAudio(media_path)
 
     start_ticks = pygame.time.get_ticks()
@@ -437,6 +508,9 @@ def main() -> None:
                 elif event.type == pygame.KEYDOWN:
                     if event.key in (pygame.K_ESCAPE, pygame.K_q):
                         running = False
+                    elif event.key == pygame.K_r:
+                        particles.reset()
+                        start_ticks = pygame.time.get_ticks()
                     elif event.key == pygame.K_SPACE:
                         paused = not paused
                         if pygame.mixer.get_init():
@@ -462,30 +536,32 @@ def main() -> None:
             screen.fill(BG_COLOR)
 
             indices, rgb_q = cur_frame
-            draw_ascii_frame(screen, glyphs, indices, rgb_q, color_mode)
+            converged = particles.draw(screen, glyphs, indices, rgb_q, elapsed, color_mode)
+            if converged:
+                draw_ascii_frame(screen, glyphs, indices, rgb_q, color_mode)
 
-            if not paused:
-                if streamer is not None:
-                    frame_accum += dt
-                    frame_time = 1.0 / fps
-                    steps = int(frame_accum // frame_time)
-                    if steps > 0:
-                        frame_accum -= steps * frame_time
-                        nxt = streamer.pop_frames(steps)
-                        if nxt is not None:
-                            cur_frame = nxt
-                elif len(gif_frames) > 1:
-                    frame_accum += dt
-                    frame_time = 1.0 / fps
-                    steps = int(frame_accum // frame_time)
-                    if steps > 0:
-                        frame_accum -= steps * frame_time
-                        gif_idx = (gif_idx + steps) % len(gif_frames)
-                        cur_frame = gif_frames[gif_idx]
+                if not paused:
+                    if streamer is not None:
+                        frame_accum += dt
+                        frame_time = 1.0 / fps
+                        steps = int(frame_accum // frame_time)
+                        if steps > 0:
+                            frame_accum -= steps * frame_time
+                            nxt = streamer.pop_frames(steps)
+                            if nxt is not None:
+                                cur_frame = nxt
+                    elif len(gif_frames) > 1:
+                        frame_accum += dt
+                        frame_time = 1.0 / fps
+                        steps = int(frame_accum // frame_time)
+                        if steps > 0:
+                            frame_accum -= steps * frame_time
+                            gif_idx = (gif_idx + steps) % len(gif_frames)
+                            cur_frame = gif_frames[gif_idx]
 
             if elapsed < show_hud_until:
                 mode_name = COLOR_MODES[color_mode]
-                hint = f"[{mode_name}]  C: Color  |  Space: Pause  |  F: Fullscreen  |  H: Help  |  Esc: Quit"
+                hint = f"[{mode_name}]  C: Color  |  R: Replay  |  Space: Pause  |  F: Fullscreen  |  Esc: Quit"
                 hud_surf = hud_font.render(hint, True, (175, 175, 185))
                 screen.blit(hud_surf, (12, win_h - 22))
 
