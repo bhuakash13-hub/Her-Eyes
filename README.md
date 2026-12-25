@@ -1,5 +1,10 @@
 # Her Eyes — True-Color ASCII Art Player & Universal Image Converter
 
+![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white)
+![OpenCV](https://img.shields.io/badge/OpenCV-4.10+-5C3EE8?style=flat-square&logo=opencv&logoColor=white)
+![Pygame](https://img.shields.io/badge/Pygame-2.6+-2B5B84?style=flat-square&logo=python&logoColor=white)
+![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)
+
 Turn any photo, animated GIF, or video (including 10+ minute videos) into an instant **True-Color ASCII art display** with enhanced eye detail and synced audio—plus a built-in **Universal Image Converter Dashboard** to convert any photo to PNG (or JPG, WEBP, ICO, PDF, etc.) with 1-click download.
 
 ## Tools Included
@@ -30,3 +35,6 @@ Turn any photo, animated GIF, or video (including 10+ minute videos) into an ins
 | `F` / `F11` | Toggle fullscreen |
 | `H` | Show/hide controls hint |
 | `Esc` / `Q` | Quit |
+
+## License
+This project is licensed under the [MIT License](LICENSE).
