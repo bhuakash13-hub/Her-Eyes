@@ -1,9 +1,9 @@
 """
-Her Eyes — True-Color ASCII Art & Video Player
+Her Eyes — High-FPS, High-Resolution True-Color ASCII Art & Video Player
+- 180-column HD ASCII resolution with adaptive CLAHE eye-detail enhancement
+- O(1) packed-key glyph cache + precomputed grid coordinates for smooth 60+ FPS
 - Reference-style particle convergence intro (scattered characters swirl into the photo/video)
-- Clean, static-free display after convergence (no mouse ripple, no shimmer wave)
-- Enhanced eye & facial detail with adaptive CLAHE + exact true-color matching
-- Smooth 60 FPS video streaming (10+ min videos) + background ffmpeg audio sync
+- Threaded video streaming (10+ min videos) + background ffmpeg audio sync
 """
 
 from __future__ import annotations
@@ -26,10 +26,10 @@ from PIL import Image, ImageSequence
 # Configuration
 # ---------------------------------------------------------------------------
 ASCII_CHARS = " .':-=+*#%@"
-COLS = 164
-BASE_CELL_W = 8
-BASE_CELL_H = 14
-BASE_FONT_SIZE = 13
+COLS = 180
+BASE_CELL_W = 7
+BASE_CELL_H = 12
+BASE_FONT_SIZE = 12
 
 CELL_W = BASE_CELL_W
 CELL_H = BASE_CELL_H
@@ -37,7 +37,7 @@ FONT_SIZE = BASE_FONT_SIZE
 
 BG_COLOR = (8, 8, 10)
 CONVERGE_DURATION = 2.8
-DEFAULT_FPS = 24.0
+DEFAULT_FPS = 30.0
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".bmp", ".tiff", ".tif", ".ico"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".wmv", ".flv", ".3gp", ".mpeg", ".mpg", ".ts"}
@@ -110,17 +110,19 @@ def load_image_universal(path: Path) -> tuple[list[np.ndarray], float]:
         return [cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)], DEFAULT_FPS
 
 
-def enhance_and_convert(bgr_frame: np.ndarray, cols: int, rows: int) -> tuple[np.ndarray, np.ndarray]:
-    """Resize BGR frame to (cols, rows) with CLAHE eye-detail enhancement and exact RGB."""
-    small_bgr = cv2.resize(bgr_frame, (cols, rows), interpolation=cv2.INTER_AREA)
+def enhance_and_convert(bgr_frame: np.ndarray, cols: int, rows: int) -> tuple[list[int], list[int]]:
+    """Resize BGR frame to (cols, rows) and return flattened (packed_tc_keys, char_indices)."""
+    small_bgr = cv2.resize(bgr_frame, (cols, rows), interpolation=cv2.INTER_LINEAR)
     rgb = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB)
     gray_u8 = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
 
     clahe_u8 = _CLAHE.apply(gray_u8)
     gray = (0.60 * gray_u8.astype(np.float32)) + (0.40 * clahe_u8.astype(np.float32))
 
-    lo = float(np.percentile(gray, 2))
-    hi = float(np.percentile(gray, 98))
+    # Fast subsampled percentile
+    sample = gray[::2, ::2]
+    lo = float(np.percentile(sample, 2))
+    hi = float(np.percentile(sample, 98))
     if hi - lo < 1e-5:
         hi = lo + 1.0
 
@@ -130,17 +132,19 @@ def enhance_and_convert(bgr_frame: np.ndarray, cols: int, rows: int) -> tuple[np
     num_chars = len(ASCII_CHARS) - 1
     indices = (norm * num_chars).astype(np.int32)
     rgb_q = (rgb >> 4).astype(np.int32)
-    return indices, rgb_q
+
+    packed = ((indices << 12) | (rgb_q[:, :, 0] << 8) | (rgb_q[:, :, 1] << 4) | rgb_q[:, :, 2]).ravel().tolist()
+    idx_flat = indices.ravel().tolist()
+    return packed, idx_flat
 
 
 class GlyphCache:
-    """Fast quantized true-color glyph cache preserving the media's exact colors."""
+    """O(1) array-indexed true-color & themed glyph cache (zero dict hashing)."""
 
     def __init__(self, font: pygame.font.Font) -> None:
         self.font = font
-        self._cache: dict[tuple[int, int, int, int], pygame.Surface] = {}
-        self._mono_cache: list[list[pygame.Surface | None]] = []
-        self.max_entries = 16000
+        self.tc_cache: list[pygame.Surface | None] = [None] * (len(ASCII_CHARS) * 4096)
+        self.mono_cache: list[list[pygame.Surface | None]] = []
         self._build_mono_themes()
 
     def _build_mono_themes(self) -> None:
@@ -156,25 +160,21 @@ class GlyphCache:
                 bright = 0.25 + 0.75 * ((idx / n) ** 0.85)
                 color = (int(base[0] * bright), int(base[1] * bright), int(base[2] * bright))
                 row.append(self.font.render(ASCII_CHARS[idx], True, color))
-            self._mono_cache.append(row)
+            self.mono_cache.append(row)
 
-    def get_true_color(self, char_idx: int, rq: int, gq: int, bq: int) -> pygame.Surface:
-        key = (char_idx, rq, gq, bq)
-        surf = self._cache.get(key)
-        if surf is None:
-            if len(self._cache) >= self.max_entries:
-                self._cache.clear()
-            color = (min(255, rq * 16 + 8), min(255, gq * 16 + 8), min(255, bq * 16 + 8))
-            surf = self.font.render(ASCII_CHARS[char_idx], True, color)
-            self._cache[key] = surf
+    def render_tc(self, key: int) -> pygame.Surface:
+        c_idx = key >> 12
+        rq = (key >> 8) & 15
+        gq = (key >> 4) & 15
+        bq = key & 15
+        color = (min(255, rq * 16 + 8), min(255, gq * 16 + 8), min(255, bq * 16 + 8))
+        surf = self.font.render(ASCII_CHARS[c_idx], True, color)
+        self.tc_cache[key] = surf
         return surf
-
-    def get_themed(self, theme_idx: int, char_idx: int) -> pygame.Surface | None:
-        return self._mono_cache[theme_idx][char_idx]
 
 
 class VideoStreamer:
-    """Streams any video in a background thread with wall-clock frame sync."""
+    """Streams any video in a background thread with 48-frame buffer and wall-clock sync."""
 
     def __init__(self, path: Path, cols: int) -> None:
         self.path = path
@@ -197,7 +197,7 @@ class VideoStreamer:
         self.rows = max(1, int((h / w) * cols * (BASE_CELL_W / BASE_CELL_H)))
         self.first_frame = enhance_and_convert(first, cols, self.rows)
 
-        self._queue: queue.Queue[tuple[np.ndarray, np.ndarray]] = queue.Queue(maxsize=24)
+        self._queue: queue.Queue[tuple[list[int], list[int]]] = queue.Queue(maxsize=48)
         self._stop = threading.Event()
         self._seek_req: int | None = None
         self._lock = threading.Lock()
@@ -226,7 +226,7 @@ class VideoStreamer:
                 except queue.Full:
                     continue
 
-    def pop_frames(self, count: int) -> tuple[np.ndarray, np.ndarray] | None:
+    def pop_frames(self, count: int) -> tuple[list[int], list[int]] | None:
         latest = None
         for _ in range(max(1, count)):
             try:
@@ -285,17 +285,14 @@ class ParticleSystem:
         self,
         surface: pygame.Surface,
         glyphs: GlyphCache,
-        indices: np.ndarray,
-        rgb_q: np.ndarray,
+        frame_data: tuple[list[int], list[int]],
         elapsed: float,
         color_mode: int,
     ) -> bool:
         if elapsed >= CONVERGE_DURATION:
             return True
 
-        flat_idx = indices.ravel()
-        flat_rgb = rgb_q.reshape(-1, 3).tolist()
-
+        packed_keys, idx_flat = frame_data
         span = max(0.2, CONVERGE_DURATION - 0.35)
         t = np.clip((elapsed - self.delay) / span, 0.0, 1.0)
         ease = 1.0 - (1.0 - t) ** 3
@@ -304,22 +301,26 @@ class ParticleSystem:
         cur_x = (self.start_x + (self.target_x - self.start_x) * ease + swirl * np.cos(self.swirl_phase)).astype(np.int32).tolist()
         cur_y = (self.start_y + (self.target_y - self.start_y) * ease + swirl * np.sin(self.swirl_phase)).astype(np.int32).tolist()
 
-        char_indices = np.where(t > 0.42, flat_idx, self.rand_chars).tolist()
-        get_tc = glyphs.get_true_color
-        get_th = glyphs.get_themed
+        use_target = (t > 0.42).tolist()
+        rand_list = self.rand_chars.tolist()
+        tc_cache = glyphs.tc_cache
+        render_tc = glyphs.render_tc
 
         if color_mode == 0:
-            blits = [
-                (get_tc(c_idx, rgb_v[0], rgb_v[1], rgb_v[2]), (x, y))
-                for x, y, c_idx, rgb_v in zip(cur_x, cur_y, char_indices, flat_rgb)
-                if c_idx > 0
-            ]
+            blits = []
+            for x, y, ut, k, rc in zip(cur_x, cur_y, use_target, packed_keys, rand_list):
+                if ut:
+                    if k >= 4096:
+                        blits.append((tc_cache[k] or render_tc(k), (x, y)))
+                else:
+                    rk = (rc << 12) | 0xEEE
+                    blits.append((tc_cache[rk] or render_tc(rk), (x, y)))
         else:
-            theme = color_mode - 1
+            theme = glyphs.mono_cache[color_mode - 1]
             blits = [
-                (get_th(theme, c_idx), (x, y))
-                for x, y, c_idx in zip(cur_x, cur_y, char_indices)
-                if c_idx > 0
+                (theme[c if ut else rc], (x, y))
+                for x, y, ut, c, rc in zip(cur_x, cur_y, use_target, idx_flat, rand_list)
+                if (c if ut else rc) > 0
             ]
         surface.blits(blits, doreturn=False)
         return False
@@ -328,40 +329,27 @@ class ParticleSystem:
 def draw_ascii_frame(
     surface: pygame.Surface,
     glyphs: GlyphCache,
-    indices: np.ndarray,
-    rgb_q: np.ndarray,
+    frame_data: tuple[list[int], list[int]],
+    pos_flat: list[tuple[int, int]],
     color_mode: int,
 ) -> None:
-    """Clean, crisp 60-FPS ASCII grid renderer (no shimmer or mouse effects)."""
-    rows, cols = indices.shape
-    idx_list = indices.tolist()
-    get_tc = glyphs.get_true_color
-    get_th = glyphs.get_themed
-
-    blits = []
+    """Ultra-fast O(1) ASCII frame renderer using precomputed positions."""
+    packed_keys, idx_flat = frame_data
     if color_mode == 0:
-        rgb_list = rgb_q.tolist()
-        for r in range(rows):
-            y = r * CELL_H
-            row_i = idx_list[r]
-            row_c = rgb_list[r]
-            for c in range(cols):
-                c_idx = row_i[c]
-                if c_idx > 0:
-                    col_v = row_c[c]
-                    blits.append((get_tc(c_idx, col_v[0], col_v[1], col_v[2]), (c * CELL_W, y)))
+        tc_cache = glyphs.tc_cache
+        render_tc = glyphs.render_tc
+        blits = [
+            (tc_cache[k] or render_tc(k), pos)
+            for k, pos in zip(packed_keys, pos_flat)
+            if k >= 4096
+        ]
     else:
-        theme = color_mode - 1
-        for r in range(rows):
-            y = r * CELL_H
-            row_i = idx_list[r]
-            for c in range(cols):
-                c_idx = row_i[c]
-                if c_idx > 0:
-                    surf = get_th(theme, c_idx)
-                    if surf is not None:
-                        blits.append((surf, (c * CELL_W, y)))
-
+        theme = glyphs.mono_cache[color_mode - 1]
+        blits = [
+            (theme[c], pos)
+            for c, pos in zip(idx_flat, pos_flat)
+            if c > 0
+        ]
     surface.blits(blits, doreturn=False)
 
 
@@ -448,7 +436,7 @@ def main() -> None:
 
     ext = media_path.suffix.lower()
     streamer: VideoStreamer | None = None
-    gif_frames: list[tuple[np.ndarray, np.ndarray]] = []
+    gif_frames: list[tuple[list[int], list[int]]] = []
     gif_idx = 0
 
     if ext in IMAGE_EXTENSIONS or ext == ".gif":
@@ -480,6 +468,7 @@ def main() -> None:
 
     win_w = cols * CELL_W
     win_h = rows * CELL_H
+    pos_flat = [(c * CELL_W, r * CELL_H) for r in range(rows) for c in range(cols)]
 
     screen = pygame.display.set_mode((win_w, win_h))
     pygame.display.set_caption(f"Her Eyes — {media_path.name}")
@@ -501,7 +490,7 @@ def main() -> None:
 
     try:
         while running:
-            dt = clock.tick(60) / 1000.0
+            dt = clock.tick(120) / 1000.0
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     running = False
@@ -535,10 +524,9 @@ def main() -> None:
             elapsed = (pygame.time.get_ticks() - start_ticks) / 1000.0
             screen.fill(BG_COLOR)
 
-            indices, rgb_q = cur_frame
-            converged = particles.draw(screen, glyphs, indices, rgb_q, elapsed, color_mode)
+            converged = particles.draw(screen, glyphs, cur_frame, elapsed, color_mode)
             if converged:
-                draw_ascii_frame(screen, glyphs, indices, rgb_q, color_mode)
+                draw_ascii_frame(screen, glyphs, cur_frame, pos_flat, color_mode)
 
                 if not paused:
                     if streamer is not None:
