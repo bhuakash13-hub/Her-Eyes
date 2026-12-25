@@ -428,6 +428,164 @@ class BackgroundAudio:
             self.temp_audio.unlink(missing_ok=True)
 
 
+def get_export_path(media_path: Path, suffix: str) -> Path:
+    """Return a non-clobbering path inside ./exports/."""
+    export_dir = Path(__file__).resolve().parent / "exports"
+    export_dir.mkdir(parents=True, exist_ok=True)
+    stem = media_path.stem
+    candidate = export_dir / f"{stem}_ascii{suffix}"
+    counter = 1
+    while candidate.exists():
+        candidate = export_dir / f"{stem}_ascii_{counter}{suffix}"
+        counter += 1
+    return candidate
+
+
+def export_png(
+    media_path: Path,
+    glyphs: GlyphCache,
+    frame_data: tuple[list[int], list[int]],
+    pos_flat: list[tuple[int, int]],
+    color_mode: int,
+    win_w: int,
+    win_h: int,
+) -> Path:
+    """Render the current ASCII frame cleanly (no HUD) and save as PNG."""
+    surf = pygame.Surface((win_w, win_h))
+    surf.fill(BG_COLOR)
+    draw_ascii_frame(surf, glyphs, frame_data, pos_flat, color_mode)
+    out_path = get_export_path(media_path, ".png")
+    pygame.image.save(surf, str(out_path))
+    return out_path
+
+
+def export_mp4(
+    media_path: Path,
+    cols: int,
+    rows: int,
+    fps: float,
+    glyphs: GlyphCache,
+    pos_flat: list[tuple[int, int]],
+    color_mode: int,
+    win_w: int,
+    win_h: int,
+    gif_frames: list[tuple[list[int], list[int]]],
+    first_frame: tuple[list[int], list[int]],
+    screen: pygame.Surface | None = None,
+    hud_font: pygame.font.Font | None = None,
+) -> Path:
+    """Export the ASCII particle intro + full photo/video as an MP4 file (with audio if video)."""
+    import imageio_ffmpeg
+
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    out_path = get_export_path(media_path, ".mp4")
+    ext = media_path.suffix.lower()
+    is_video = ext not in IMAGE_EXTENSIONS and ext != ".gif"
+    out_fps = fps if is_video else 30.0
+
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-f",
+        "rawvideo",
+        "-vcodec",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{win_w}x{win_h}",
+        "-r",
+        f"{out_fps:.3f}",
+        "-i",
+        "-",
+    ]
+    if is_video:
+        cmd.extend(["-i", str(media_path), "-map", "0:v:0", "-map", "1:a:0?"])
+
+    cmd.extend([
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-vf",
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        "-crf",
+        "18",
+        "-preset",
+        "fast",
+        "-shortest",
+        str(out_path),
+    ])
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+    offscreen = pygame.Surface((win_w, win_h))
+    exp_particles = ParticleSystem(rows, cols, win_w, win_h)
+    intro_frames = max(1, int(CONVERGE_DURATION * out_fps))
+
+    def write_surface(s: pygame.Surface, progress_text: str) -> None:
+        if proc.stdin is not None:
+            proc.stdin.write(pygame.image.tobytes(s, "RGB"))
+        if screen is not None and hud_font is not None:
+            pygame.event.pump()
+            screen.blit(s, (0, 0))
+            msg = hud_font.render(progress_text, True, (240, 240, 245))
+            screen.blit(msg, (12, win_h - 24))
+            pygame.display.flip()
+
+    try:
+        # 1. Render particle convergence intro
+        for i in range(intro_frames):
+            t_sec = i / out_fps
+            offscreen.fill(BG_COLOR)
+            exp_particles.draw(offscreen, glyphs, first_frame, t_sec, color_mode)
+            write_surface(offscreen, f"Exporting MP4... Intro {int((i + 1) / intro_frames * 100)}%")
+
+        # 2. Render main photo / GIF / video
+        if is_video:
+            cap = cv2.VideoCapture(str(media_path))
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            idx = 0
+            while True:
+                ret, bgr = cap.read()
+                if not ret or bgr is None:
+                    break
+                fdata = enhance_and_convert(bgr, cols, rows)
+                offscreen.fill(BG_COLOR)
+                draw_ascii_frame(offscreen, glyphs, fdata, pos_flat, color_mode)
+                idx += 1
+                pct = f"{int(idx / total * 100)}%" if total > 0 else f"frame {idx}"
+                write_surface(offscreen, f"Exporting MP4... {pct}")
+            cap.release()
+        elif len(gif_frames) > 1:
+            loops = max(2, int((4.0 * out_fps) / len(gif_frames)) + 1)
+            for _ in range(loops):
+                for gf in gif_frames:
+                    offscreen.fill(BG_COLOR)
+                    draw_ascii_frame(offscreen, glyphs, gf, pos_flat, color_mode)
+                    write_surface(offscreen, "Exporting GIF to MP4...")
+        else:
+            hold_frames = int(3.2 * out_fps)
+            offscreen.fill(BG_COLOR)
+            draw_ascii_frame(offscreen, glyphs, first_frame, pos_flat, color_mode)
+            for i in range(hold_frames):
+                write_surface(offscreen, f"Exporting MP4... {int((i + 1) / hold_frames * 100)}%")
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()
+        proc.wait()
+
+    if proc.returncode != 0:
+        raise RuntimeError("ffmpeg failed while exporting MP4")
+    return out_path
+
+
 def main() -> None:
     cli_arg = sys.argv[1] if len(sys.argv) > 1 else None
     media_path = pick_media_file(cli_arg)
@@ -486,6 +644,7 @@ def main() -> None:
     fullscreen = False
     color_mode = 0
     show_hud_until = 5.0
+    hud_message = ""
     running = True
 
     try:
@@ -500,6 +659,38 @@ def main() -> None:
                     elif event.key == pygame.K_r:
                         particles.reset()
                         start_ticks = pygame.time.get_ticks()
+                    elif event.key == pygame.K_s:
+                        saved = export_png(media_path, glyphs, cur_frame, pos_flat, color_mode, win_w, win_h)
+                        hud_message = f"Saved PNG: exports/{saved.name}"
+                        show_hud_until = (pygame.time.get_ticks() - start_ticks) / 1000.0 + 4.0
+                    elif event.key == pygame.K_d:
+                        was_paused = paused
+                        paused = True
+                        if pygame.mixer.get_init():
+                            pygame.mixer.music.pause()
+                        try:
+                            saved = export_mp4(
+                                media_path,
+                                cols,
+                                rows,
+                                fps,
+                                glyphs,
+                                pos_flat,
+                                color_mode,
+                                win_w,
+                                win_h,
+                                gif_frames,
+                                cur_frame,
+                                screen=screen,
+                                hud_font=hud_font,
+                            )
+                            hud_message = f"Saved MP4: exports/{saved.name}"
+                        except Exception as exc:
+                            hud_message = f"Export failed: {exc}"
+                        paused = was_paused
+                        if not paused and pygame.mixer.get_init():
+                            pygame.mixer.music.unpause()
+                        show_hud_until = (pygame.time.get_ticks() - start_ticks) / 1000.0 + 4.5
                     elif event.key == pygame.K_SPACE:
                         paused = not paused
                         if pygame.mixer.get_init():
@@ -509,6 +700,7 @@ def main() -> None:
                                 pygame.mixer.music.unpause()
                     elif event.key == pygame.K_c:
                         color_mode = (color_mode + 1) % len(COLOR_MODES)
+                        hud_message = ""
                         show_hud_until = (pygame.time.get_ticks() - start_ticks) / 1000.0 + 2.5
                     elif event.key in (pygame.K_f, pygame.K_F11):
                         fullscreen = not fullscreen
@@ -519,6 +711,7 @@ def main() -> None:
                     elif event.key == pygame.K_LEFT and streamer is not None:
                         streamer.seek_relative(-5.0)
                     elif event.key == pygame.K_h:
+                        hud_message = ""
                         show_hud_until = (pygame.time.get_ticks() - start_ticks) / 1000.0 + 4.0
 
             elapsed = (pygame.time.get_ticks() - start_ticks) / 1000.0
@@ -549,7 +742,9 @@ def main() -> None:
 
             if elapsed < show_hud_until:
                 mode_name = COLOR_MODES[color_mode]
-                hint = f"[{mode_name}]  C: Color  |  R: Replay  |  Space: Pause  |  F: Fullscreen  |  Esc: Quit"
+                hint = hud_message or (
+                    f"[{mode_name}]  S: Save PNG  |  D: Download MP4  |  C: Color  |  R: Replay  |  Esc: Quit"
+                )
                 hud_surf = hud_font.render(hint, True, (175, 175, 185))
                 screen.blit(hud_surf, (12, win_h - 22))
 

@@ -29,7 +29,10 @@ Turn any photo, animated GIF, or video (including 10+ minute videos) into an ins
 ## Player Controls (`Her_Eyes.bat`)
 | Key | Action |
 |---|---|
+| `S` | Save current ASCII frame as **PNG** (`exports/`) |
+| `D` | Download/Export ASCII **MP4 video** with intro & audio (`exports/`) |
 | `C` | Switch color mode (`True Color`, `Warm Mono`, `Cyber Cyan`, `Rose Gold`) |
+| `R` | Replay particle convergence intro |
 | `Space` | Pause / resume video & audio |
 | `Left` / `Right` | Seek ±5 seconds (videos) |
 | `F` / `F11` | Toggle fullscreen |
